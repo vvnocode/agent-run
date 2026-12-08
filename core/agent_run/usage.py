@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -59,7 +60,9 @@ CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 CLAUDE_POLL_SECONDS = 300.0        # 正常每 5 分钟请求一次
 CLAUDE_MIN_GAP_SECONDS = 60.0      # Stop 后提前刷新，但两次请求至少间隔 60 秒
-CLAUDE_MAX_BACKOFF_SECONDS = 1200.0  # 限流或网络错误按 5、10、20 分钟退避
+CLAUDE_MAX_BACKOFF_SECONDS = 3600.0  # 网络错误或异常响应按 5、10、20、40、60 分钟指数退避
+CLAUDE_RATE_LIMIT_MIN_SECONDS = 3600.0  # HTTP 429 冷却窗实测约 52.5 分钟，首次限流即保底退避 60 分钟，防止提前重撞把服务端冷却续期
+CLAUDE_RETRY_AFTER_PADDING_SECONDS = 60.0  # 服务端返回 Retry-After 秒数时附加的安全缓冲余量
 CLAUDE_STALE_SECONDS = 1800.0      # 超过 30 分钟没有成功更新，数据作废，显示“暂无数据”
 CLAUDE_TIMEOUT_SECONDS = 10.0
 
@@ -277,8 +280,29 @@ def parse_claude_usage(body):
     return _claude_window(body.get("five_hour")), _claude_window(body.get("seven_day"))
 
 
+def parse_retry_after(value):
+    """解析 HTTP Retry-After 响应头中的正数等待秒数；缺失、非数值或非正数时返回 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            seconds = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
 def fetch_claude_usage(token):
-    """请求一次用量接口，返回 (HTTP 状态码, 响应体)。网络错误照常抛出。"""
+    """请求一次用量接口，成功返回 (HTTP 状态码, 响应体)，HTTP 错误返回 (状态码, b"", Retry-After 秒数或 None)。网络错误照常抛出。"""
     request = urllib.request.Request(CLAUDE_USAGE_URL, method="GET", headers={
         "Authorization": "Bearer " + token,
         "anthropic-beta": "oauth-2025-04-20",
@@ -289,8 +313,18 @@ def fetch_claude_usage(token):
         with urllib.request.urlopen(request, timeout=CLAUDE_TIMEOUT_SECONDS) as response:
             return response.status, response.read(65536)
     except urllib.error.HTTPError as exc:
-        # 只取状态码；错误响应体不保留
-        return exc.code, b""
+        # 只提取状态码与 Retry-After 冷却秒数；错误响应体不保留并及时释放底层连接句柄
+        raw_retry = None
+        if exc.headers is not None:
+            raw_retry = exc.headers.get("Retry-After")
+            if raw_retry is None:
+                raw_retry = exc.headers.get("retry-after")
+        retry_after = parse_retry_after(raw_retry)
+        try:
+            exc.close()
+        except OSError:
+            pass
+        return exc.code, b"", retry_after
 
 
 class ClaudePoller:
@@ -349,7 +383,10 @@ class ClaudePoller:
             self._bad_token = None
             self._last_request = now
         try:
-            status, body = self._fetch(token)
+            # 兼容注入替身返回的 (status, body) 二元组与真实请求带 Retry-After 的三元组
+            fetched = self._fetch(token)
+            status, body = fetched[0], fetched[1]
+            retry_after = fetched[2] if len(fetched) > 2 else None
         except (OSError, ValueError, http.client.HTTPException) as exc:
             # 异常信息里可能带有请求内容，只记录异常类型
             self._fail(now, "网络错误（%s）" % type(exc).__name__)
@@ -358,6 +395,13 @@ class ClaudePoller:
             with self._lock:
                 self._bad_token = digest
             self._wait(now, "用量接口返回 HTTP %d，等待 Claude Code 更新登录令牌" % status)
+            return
+        if status == 429:
+            # Anthropic 用量接口的 429 冷却窗长达 ~52.5 分钟；保底退避 1 小时并尊重更长的 Retry-After，避免提前重撞续期死锁
+            min_delay = CLAUDE_RATE_LIMIT_MIN_SECONDS
+            if _is_number(retry_after) and math.isfinite(retry_after) and retry_after > 0:
+                min_delay = max(min_delay, float(retry_after) + CLAUDE_RETRY_AFTER_PADDING_SECONDS)
+            self._fail(now, "用量接口返回 HTTP 429", min_delay=min_delay)
             return
         if status != 200:
             self._fail(now, "用量接口返回 HTTP %d" % status)
@@ -389,11 +433,12 @@ class ClaudePoller:
             self._failures = 0
             self._next = now + CLAUDE_POLL_SECONDS
 
-    def _fail(self, now, reason):
-        """限流、网络错误或响应异常：按 5、10、20 分钟退避。"""
+    def _fail(self, now, reason, min_delay=0.0):
+        """限流、网络错误或响应异常：按 5、10、20、40、60 分钟指数退避，且不短于调用方指定的最小冷却秒数 min_delay。"""
         with self._lock:
             self._failures += 1
-            delay = min(CLAUDE_POLL_SECONDS * (2 ** (self._failures - 1)), CLAUDE_MAX_BACKOFF_SECONDS)
+            exp_delay = min(CLAUDE_POLL_SECONDS * (2 ** (self._failures - 1)), CLAUDE_MAX_BACKOFF_SECONDS)
+            delay = max(exp_delay, float(min_delay))
             self._next = now + delay
         self._set_error("%s，%d 分钟后重试" % (reason, delay // 60))
 
