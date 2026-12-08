@@ -2,11 +2,14 @@
 
 Codex 用夹具会话文件，Claude Code 用注入的凭据读取函数与请求函数，不访问钥匙串和网络。
 """
+import io
 import json
 import logging
 import os
 import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 
 from agent_run.usage import (
     NO_LIMIT,
@@ -16,8 +19,10 @@ from agent_run.usage import (
     claude_plan_label,
     classify_codex_limits,
     codex_plan_label,
+    fetch_claude_usage,
     parse_claude_credentials,
     parse_claude_usage,
+    parse_retry_after,
     read_codex_usage,
 )
 
@@ -283,23 +288,64 @@ class ClaudePollerTest(unittest.TestCase):
         self.assertIsNone(self.poller.result(NOW + 600).error)
 
     def test_rate_limit_and_network_errors_back_off(self):
-        self.fake.responses = [(429, b""), OSError("boom"), OSError("boom"), OSError("boom"), (200, OK_BODY)]
+        # 网络错误按 5、10、20、40、60 分钟指数退避至 3600 秒上限
+        self.fake.responses = [
+            OSError("boom"),
+            OSError("boom"),
+            OSError("boom"),
+            OSError("boom"),
+            OSError("boom"),
+            OSError("boom"),
+            (200, OK_BODY),
+        ]
         t = NOW
         gaps = []
-        for _ in range(4):
+        for _ in range(6):
             self.poller.poll(t)
             gap = 60
             while not self.poller.due(t + gap):
                 gap += 60
             gaps.append(gap)
             t += gap
-        self.assertEqual(gaps, [300, 600, 1200, 1200])
+        self.assertEqual(gaps, [300, 600, 1200, 2400, 3600, 3600])
         # 退避期间 Stop 不提前请求
         self.poller.request_refresh(t - 1100)
         self.assertFalse(self.poller.due(t - 1100))
         self.poller.poll(t)
         self.assertTrue(self.poller.due(t + 300))
         self.assertIsNone(self.poller.result(t).error)
+
+    def test_429_respects_retry_after_and_at_least_one_hour_floor(self):
+        # Anthropic /api/oauth/usage 的 429 冷却窗实测达 ~3154s，429 首次即保底等满 3600s，
+        # 若响应携带更长的 Retry-After 秒数则按 Retry-After + 60s 余量等待，防止提前重撞把冷却续期
+        self.assertEqual(parse_retry_after("3154"), 3154.0)
+        self.assertIsNone(parse_retry_after("invalid"))
+        self.assertIsNone(parse_retry_after("-5"))
+        self.assertIsNone(parse_retry_after(None))
+
+        self.fake.responses = [(429, b""), (429, b"", 4200.0), (200, OK_BODY)]
+        self.poller.poll(NOW)
+        self.assertFalse(self.poller.due(NOW + 3599))
+        self.assertTrue(self.poller.due(NOW + 3600))
+        self.assertIn("60 分钟后重试", self.poller.result(NOW).error)
+
+        t2 = NOW + 3600
+        self.poller.poll(t2)
+        self.assertFalse(self.poller.due(t2 + 4259))
+        self.assertTrue(self.poller.due(t2 + 4260))
+        self.assertIn("71 分钟后重试", self.poller.result(t2).error)
+
+    def test_fetch_extracts_retry_after_on_http_error(self):
+        # HTTPError 429 携带 Retry-After 响应头时应解析秒数随三元组返回，且丢弃错误响应体
+        err = urllib.error.HTTPError(
+            url="https://api.anthropic.com/api/oauth/usage",
+            code=429,
+            msg="Too Many Requests",
+            hdrs={"Retry-After": "3154"},
+            fp=io.BytesIO(b'{"error":"rate_limited"}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            self.assertEqual(fetch_claude_usage("dummy-token"), (429, b"", 3154.0))
 
     def test_failure_keeps_recent_data_then_expires_it(self):
         self.fake.responses = [(200, OK_BODY), (429, b"")]
